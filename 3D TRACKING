@@ -1,0 +1,885 @@
+# # Copyright (c) Meta Platforms, Inc. and affiliates
+# # Imports (same as original, grouped)
+# import argparse
+# import colorsys
+# import hashlib
+# import io
+# import json
+# import logging
+# import os
+# import pickle
+# import random
+# import sys
+# import yaml
+# import cv2
+# import matplotlib as mpl
+# mpl.use('Agg')
+# import matplotlib.pyplot as plt
+# from mpl_toolkits.mplot3d import Axes3D
+# import numpy as np
+# import open3d as o3d
+# import plotly.graph_objects as go
+# import torch
+# import torch.distributed as dist
+# import torch.nn as nn
+# import torch.nn.functional as F
+# from PIL import Image
+# from box import Box
+# from collections import OrderedDict
+# from groundingdino.util.inference import load_model
+# from groundingdino.util.inference import predict as dino_predict
+# from pathlib import Path
+# from scipy.spatial.distance import directed_hausdorff
+# from scipy.spatial.transform import Rotation as R
+# from scipy.stats import mode
+# from segment_anything.utils.transforms import ResizeLongestSide
+# from torch.utils.data import DataLoader
+# from torchvision.ops import box_convert
+# import groundingdino.datasets.transforms as T
+# from tqdm import tqdm, trange
+# from ultralytics import YOLO
+# sys.path.insert(0, 'Orient_Anything')
+# from huggingface_hub import hf_hub_download
+# from vision_tower import DINOv2_MLP
+# from transformers import AutoImageProcessor
+# from inference import get_3angle
+# from utils import background_preprocess, render_3D_axis, overlay_images_with_scaling
+# sys.path.append(os.path.join(os.getcwd(), 'detect_anything'))
+# from train_utils import *
+# from wrap_model import WrapModel
+# # Disable distributed
+# torch.distributed.is_available = lambda: False
+# torch.distributed.is_initialized = lambda: False
+# torch.distributed.get_world_size = lambda group=None: 1
+# torch.distributed.get_rank = lambda group=None: 0
+# logger = logging.getLogger("detany3d")
+# sys.dont_write_bytecode = True
+# sys.path.append(os.getcwd())
+# np.set_printoptions(suppress=True)
+# # Constants (adjusted for single image)
+# CATEGORY_NAMES = ['cargo', 'box']
+# BOX_CLASS_INDEX = CATEGORY_NAMES.index('box')
+# CONFIDENCE_THRESHOLD = 0.5
+# IMAGE_HEIGHT = 720 # Adjust to your image size
+# IMAGE_WIDTH = 1280 # Adjust to your image size
+# OUTPUT_DIR = "./single_image_output" # New output dir for test
+# # Orient-Anything config
+# OA_CHECKPOINT = hf_hub_download(repo_id="Viglong/Orient-Anything", filename="ronormsigma1/dino_weight.pt", repo_type="model", cache_dir='./')
+# OA_DEVICE = 'cuda' if torch.cuda.is_available() else 'cpu'
+# OA_MODEL = DINOv2_MLP(dino_mode='large', in_dim=1024, out_dim=360 + 180 + 360 + 2, evaluate=True, mask_dino=False, frozen_back=False)
+# OA_MODEL.load_state_dict(torch.load(OA_CHECKPOINT, map_location='cpu'))
+# OA_MODEL = OA_MODEL.to(OA_DEVICE)
+# OA_MODEL.eval()
+# OA_PREPROCESS = AutoImageProcessor.from_pretrained('facebook/dinov2-large', cache_dir='./')
+# # Refinement debug
+# EULER_SEQUENCE = 'yxz'
+# FLIP_AZIMUTH = True
+# SWAP_XZ_AXES = True
+# PRINT_MATRICES = True
+# # DetAny3D config
+# CONFIG_FILE = "./detect_anything/configs/demo.yaml"
+# CATEGORY_NAMES = ['box','person']
+# torch.set_grad_enabled(False)
+
+# # Global track history for 2D trajectories
+# track_history = {}  # track_id: list of np.array([u, v])
+
+# def get_color_for_track(track_id):
+#     """Generate a consistent color for a track_id using hash."""
+#     h = int(hashlib.md5(str(track_id).encode()).hexdigest(), 16) % 360 / 360.0
+#     return tuple(int(c * 255) for c in colorsys.hsv_to_rgb(h, 1.0, 1.0))
+
+# def validate_bbox(bbox, image_width, image_height):
+#     # bbox: A list or array of four floats or integers representing the bounding box coordinates in [x1, y1, x2, y2] format.
+#     # image_width: Width of the image (int).
+#     # image_height: Height of the image (int).
+#     """Validate bounding box coordinates."""
+#     x1, y1, x2, y2 = bbox
+#     if not (0 <= x1 < x2 <= image_width and 0 <= y1 < y2 <= image_height):
+#         logger.warning(f"Invalid bbox: {bbox} for image size ({image_width}, {image_height})")
+#         return False
+#     return True
+# def crop_hw(img):
+#     if img.dim() == 4:
+#         img = img.squeeze(0)
+#     h, w = img.shape[1:3]
+#     assert max(h, w) % 112 == 0, "target_size must be divisible by 112"
+#     new_h = (h // 14) * 14
+#     new_w = (w // 14) * 14
+#     center_h, center_w = h // 2, w // 2
+#     start_h = center_h - new_h // 2
+#     start_w = center_w - new_w // 2
+#     img_cropped = img[:, start_h:start_h + new_h, start_w:start_w + new_w]
+#     return img_cropped.unsqueeze(0)
+# def preprocess(x, cfg):
+#     sam_pixel_mean = torch.Tensor(cfg.dataset.pixel_mean).view(-1, 1, 1)
+#     sam_pixel_std = torch.Tensor(cfg.dataset.pixel_std).view(-1, 1, 1)
+#     x = (x - sam_pixel_mean) / sam_pixel_std
+#     h, w = x.shape[-2:]
+#     padh = cfg.model.pad - h
+#     padw = cfg.model.pad - w
+#     x = F.pad(x, (0, padw, 0, padh))
+#     return x
+# def preprocess_dino(x):
+#     x = x / 255
+#     IMAGENET_DATASET_MEAN = torch.tensor([0.485, 0.456, 0.406]).view(-1, 1, 1)
+#     IMAGENET_DATASET_STD = torch.tensor([0.229, 0.224, 0.225]).view(-1, 1, 1)
+#     x = (x - IMAGENET_DATASET_MEAN) / IMAGENET_DATASET_STD
+#     return x
+# def adjust_brightness(color, factor=1.0, v_min=0.0):
+#     r, g, b = color
+#     h, s, v = colorsys.rgb_to_hsv(r, g, b)
+#     v = min(1.0, max(v_min, v * factor))
+#     return colorsys.hsv_to_rgb(h, s, v)
+# def get_3d_box_from_detany3d(my_sam_model, cfg, rgb, K, bboxes, class_ids, track_ids, threshold=0.5):
+#     """Batch all 2D bboxes for single DetAny3D call, refine all candidates with intrinsic prompt."""
+#     if isinstance(bboxes, np.ndarray) and bboxes.ndim == 1:
+#         bboxes = [bboxes]
+#     elif not isinstance(bboxes, list):
+#         raise ValueError("bboxes must be list or single np.array[4]")
+#     # Intrinsic text prompt
+#     intrinsic_text = f"fx {K[0,0]:.2f} fy {K[1,1]:.2f} cx {K[0,2]:.2f} cy {K[1,2]:.2f}"
+#     # Batch all bboxes
+#     img = cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB)
+#     raw_img = img.copy()
+#     original_size = raw_img.shape[:2]
+#     img_torch = torch.from_numpy(raw_img).permute(2, 0, 1).float().unsqueeze(0)
+#     sam_trans = ResizeLongestSide(cfg.model.pad)
+#     img_torch = sam_trans.apply_image_torch(img_torch)
+#     img_torch = crop_hw(img_torch)
+#     before_pad_size = tuple(img_torch.shape[2:])
+#     img_for_sam = preprocess(img_torch, cfg).to('cuda:0')
+#     img_for_dino = preprocess_dino(img_torch).to('cuda:0')
+#     vit_pad_size = (before_pad_size[0] // cfg.model.image_encoder.patch_size, before_pad_size[1] // cfg.model.image_encoder.patch_size) if cfg.model.vit_pad_mask else (cfg.model.pad // cfg.model.image_encoder.patch_size, cfg.model.pad // cfg.model.image_encoder.patch_size)
+#     bbox_2d_list = [b.astype(int).tolist() for b in bboxes if validate_bbox(b, rgb.shape[1], rgb.shape[0])]
+#     if not bbox_2d_list:
+#         return [], [], [], [], [], rgb.copy()
+#     bbox_2d_tensor = sam_trans.apply_boxes_torch(torch.tensor(bbox_2d_list), original_size).to(torch.int).to('cuda:0')
+#     input_dict = {
+#         "images": img_for_sam,
+#         'vit_pad_size': torch.tensor(vit_pad_size).to('cuda:0').unsqueeze(0),
+#         "images_shape": torch.Tensor(before_pad_size).to('cuda:0').unsqueeze(0),
+#         "image_for_dino": img_for_dino,
+#         "boxes_coords": bbox_2d_tensor,
+#         "text": intrinsic_text,
+#     }
+#     ret_dict = my_sam_model(input_dict)
+#     pred_K = ret_dict['pred_K']
+#     K_np = pred_K.detach().cpu().numpy()
+#     decoded_bboxes_pred_2d, decoded_bboxes_pred_3d = decode_bboxes(ret_dict, cfg, pred_K)
+#     rot_mat = rotation_6d_to_matrix(ret_dict['pred_pose_6d'])
+#     pred_box_ious = ret_dict.get('pred_box_ious', None)
+#     if len(decoded_bboxes_pred_2d) == 0:
+#         return [], [], [], [], [], rgb.copy()
+#     # Color sampling
+#     pixels = raw_img.reshape(-1, 3) / 255.0
+#     brightness = pixels.mean(axis=1)
+#     prob = brightness / brightness.sum()
+#     sampled_indices = np.random.choice(pixels.shape[0], min(100, pixels.shape[0]), p=prob, replace=False)
+#     sampled_colors = pixels[sampled_indices]
+#     sampled_colors = sorted(sampled_colors, key=lambda c: colorsys.rgb_to_hsv(*c)[2])
+#     adjusted_colors = [adjust_brightness(c, factor=2.0, v_min=0.4) for c in sampled_colors]
+#     # Origin img
+#     img_slice = img_for_sam[0, :, :before_pad_size[0], :before_pad_size[1]].cpu()
+#     origin_img = torch.Tensor([58.395, 57.12, 57.375]).view(-1, 1, 1) * img_slice + torch.Tensor([123.675, 116.28, 103.53]).view(-1, 1, 1)
+#     # No refinement with Orient-Anything
+#     # Aggregate all valid
+#     center_cams, dimensions_list, rot_mats_list, class_idxs_list, scores_list = [], [], [], [], []
+#     for i in range(len(decoded_bboxes_pred_3d)):
+#         x, y, z, w, h, l, yaw = decoded_bboxes_pred_3d[i].detach().cpu().numpy()
+#         rot_mat_i = rot_mat[i].detach().cpu().numpy()
+#         center_cam = np.array([x, y, z], dtype=np.float32)
+#         dimensions = np.array([w, h, l], dtype=np.float32)
+#         pred_class_idx = class_ids[i]
+#         pred_score = pred_box_ious[i][torch.argmax(pred_box_ious[i])].item() if pred_box_ious is not None else 1.0
+#         if pred_score >= threshold:
+#             center_cams.append(center_cam)
+#             dimensions_list.append(dimensions)
+#             rot_mats_list.append(rot_mat_i)
+#             class_idxs_list.append(pred_class_idx)
+#             scores_list.append(pred_score)
+#             # Append 2D center to history
+#             center_2d = np.array([(bboxes[i][0] + bboxes[i][2]) / 2, (bboxes[i][1] + bboxes[i][3]) / 2])
+#             track_id = track_ids[i]
+#             if track_id not in track_history:
+#                 track_history[track_id] = []
+#             track_history[track_id].append(center_2d)
+#     # Vis all
+#     label_list = [f"{CATEGORY_NAMES[class_ids[i]]} ID:{track_ids[i]}" for i in range(len(bboxes))]
+#     vis_img = visualize_boxes(decoded_bboxes_pred_3d, rot_mat, decoded_bboxes_pred_2d, label_list, pred_box_ious, adjusted_colors, origin_img, K_np)
+#     # Draw trajectories on vis_img
+#     for track_id, points in track_history.items():
+#         if len(points) >= 10:
+#             points_array = np.array(points, dtype=np.int32)
+#             color = get_color_for_track(track_id)
+#             cv2.polylines(vis_img, [points_array], isClosed=False, color=color, thickness=2)
+#     if not center_cams:
+#         return [], [], [], [], [], rgb.copy()
+#     return center_cams, dimensions_list, rot_mats_list, class_idxs_list, scores_list, vis_img
+# def get_rotation_matrix(rotation):
+#     rotation = np.array(rotation)
+#     if rotation.ndim == 2 and rotation.shape == (3, 3):
+#         return rotation
+#     elif rotation.ndim == 1 and rotation.size == 9:
+#         return rotation.reshape(3, 3)
+#     elif rotation.ndim == 1 and rotation.size == 6:
+#         rot = rotation.reshape(2, 3)
+#         b1 = rot[0] / np.linalg.norm(rot[0])
+#         b3 = np.cross(b1, rot[1])
+#         b3 /= np.linalg.norm(b3)
+#         b2 = np.cross(b3, b1)
+#         return np.vstack((b1, b2, b3))
+#     else:
+#         raise ValueError(f"Unknown rotation shape: {rotation.shape}")
+# # New function for single-image processing (updated to use validate_bbox)
+# def visualize_boxes(bboxes_3d, rot_mat, decoded_bboxes_pred_2d, label_list, pred_box_ious, adjusted_colors, origin_img, K_np):
+#     todo = cv2.cvtColor(origin_img.permute(1, 2, 0).numpy(), cv2.COLOR_RGB2BGR)
+#     for i in range(len(decoded_bboxes_pred_2d)):
+#         if i >= len(adjusted_colors):
+#             break
+#         x, y, z, w, h, l, yaw = bboxes_3d[i].detach().cpu().numpy()
+#         rot_mat_i = rot_mat[i].detach().cpu().numpy()
+#         vertices_3d, fore_plane_center_3d = compute_3d_bbox_vertices(x, y, z, w, h, l, yaw, rot_mat_i)
+#         vertices_2d = project_to_image(vertices_3d, K_np.squeeze(0))
+#         fore_plane_center_2d = project_to_image(fore_plane_center_3d, K_np.squeeze(0))
+#         color = adjusted_colors[i]
+#         color = [min(255, c * 255) for c in color]
+#         best_j = torch.argmax(pred_box_ious[i])
+#         iou_score = pred_box_ious[i][best_j].item()
+#         draw_bbox_2d(todo, vertices_2d, color=(int(color[0]), int(color[1]), int(color[2])), thickness=3)
+#         if label_list[i] is not None:
+#             draw_text(todo, f"{label_list[i]} {[round(c, 2) for c in bboxes_3d[i][3:6].detach().cpu().numpy().tolist()]}", box_cxcywh_to_xyxy(decoded_bboxes_pred_2d[i]).detach().cpu().numpy().tolist(), scale=0.50 * todo.shape[0] / 500, bg_color=color)
+#     return todo
+# def process_single_image(image_path: str, K: np.ndarray, output_dir: str = OUTPUT_DIR):
+#     """Process a single RGB image for 3D box detection (original function, without tracking)."""
+#     output_dir = Path(output_dir)
+#     output_dir.mkdir(parents=True, exist_ok=True)
+#     # Load image
+#     rgb = cv2.imread(image_path) # BGR
+#     if rgb is None:
+#         raise ValueError(f"Failed to load image: {image_path}")
+#     if rgb.shape[:2] != (IMAGE_HEIGHT, IMAGE_WIDTH):
+#         rgb = cv2.resize(rgb, (IMAGE_WIDTH, IMAGE_HEIGHT))
+#     # YOLO 2D detection (no tracking)
+#     yolo_model = YOLO(r'/root/DetAny3D/thesis_3d/best.pt') # Adjust path if needed
+#     results = yolo_model.predict(source=image_path, conf=CONFIDENCE_THRESHOLD, verbose=False)
+#     detections = results[0].boxes
+#     xyxy = detections.xyxy.cpu().numpy()
+#     confidences = detections.conf.cpu().numpy()
+#     class_ids = detections.cls.cpu().numpy()
+#     # Collect all valid bboxes
+#     valid_bboxes = []
+#     valid_class_ids = []
+#     annotated_image = rgb.copy()
+#     for i, (bbox, conf, class_id) in enumerate(zip(xyxy, confidences, class_ids)):
+#         if not validate_bbox(bbox, IMAGE_WIDTH, IMAGE_HEIGHT):
+#             continue
+#         valid_bboxes.append(bbox)
+#         valid_class_ids.append(int(class_id))
+#         x1, y1, x2, y2 = map(int, bbox)
+#         cv2.rectangle(annotated_image, (x1, y1), (x2, y2), (0, 255, 0), 2)
+#         label = f"{CATEGORY_NAMES[int(class_id)]} Conf:{conf:.2f}"
+#         cv2.putText(annotated_image, label, (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
+#     # Run DetAny3D once on all valid bboxes
+#     detections_3d = []
+#     if valid_bboxes:
+#         center_cams, dimensions_list, rot_mats_list, class_idxs_list, scores_list, im_concat = get_3d_box_from_detany3d(
+#             my_sam_model, cfg, rgb, K, valid_bboxes, valid_class_ids, list(range(len(valid_bboxes))), threshold=0.5
+#         )
+#         print("center_cams:", center_cams)
+#         if not center_cams:
+#             logger.info("No valid 3D detections; skipping")
+#         else:
+#             track_ids = list(range(len(center_cams))) # Fallback IDs
+#             class_names = [CATEGORY_NAMES[valid_class_ids[j]] for j in range(len(center_cams))]
+#             vis_path = output_dir / "detections_vis.jpg"
+#             cv2.imwrite(str(vis_path), im_concat)
+#             logger.info(f"Saved visualization to {vis_path}")
+#             # Collect results (one entry per 3D detection)
+#             for j, (center_cam, dimensions, rotation, pred_class_idx, pred_score) in enumerate(zip(center_cams, dimensions_list, rot_mats_list, class_idxs_list, scores_list)):
+#                 # Map back to original bbox (approximate by index, since batched)
+#                 orig_bbox = valid_bboxes[j] if j < len(valid_bboxes) else None
+#                 detections_3d.append({
+#                     "bbox_2d": orig_bbox.tolist() if orig_bbox is not None else None,
+#                     "sub_id": j,
+#                     "center_cam": center_cam.tolist(),
+#                     "dimensions": dimensions.tolist(),
+#                     "rotation": rotation.tolist(),
+#                     "score": pred_score
+#                 })
+#     # Save annotated image
+#     annotated_path = output_dir / "annotated_image.jpg"
+#     cv2.imwrite(str(annotated_path), annotated_image)
+#     logger.info(f"Saved annotated image to {annotated_path}")
+#     # Save JSON results
+#     json_path = output_dir / "detections_3d.json"
+#     with open(json_path, 'w') as f:
+#         json.dump({"detections": detections_3d}, f, indent=4)
+#     logger.info(f"Saved 3D detections to {json_path}")
+# def process_frame_sequence(frame_dir: str, K: np.ndarray, output_dir: str = OUTPUT_DIR):
+#     """Process a sequence of RGB frames (e.g., from a directory) with YOLO tracking for persistent IDs across frames."""
+#     output_dir = Path(output_dir)
+#     output_dir.mkdir(parents=True, exist_ok=True)
+#     # YOLO with tracking
+#     yolo_model = YOLO(r'/root/DetAny3D/thesis_3d/best.pt') # Adjust path if needed
+#     # Source as directory pattern for sequential processing (treat as video sequence)
+#     source = os.path.join(frame_dir, '*.jpg') # Assumes sorted frames; for video, use video_path.mp4
+#     results = yolo_model.track(source=source, conf=CONFIDENCE_THRESHOLD, verbose=False, persist=True) # Enable tracking with persist for ID continuity
+#     # Process each frame
+#     frame_paths = sorted([os.path.join(frame_dir, f) for f in os.listdir(frame_dir) if f.endswith('.jpg')]) # Ensure order
+#     for frame_idx, (frame_path, frame_results) in enumerate(zip(frame_paths, results)):
+#         frame_output_dir = output_dir / f"frame_{frame_idx:06d}"
+#         frame_output_dir.mkdir(parents=True, exist_ok=True)
+#         # Load frame
+#         rgb = cv2.imread(frame_path) # BGR
+#         if rgb is None:
+#             logger.warning(f"Failed to load frame: {frame_path}")
+#             continue
+#         if rgb.shape[:2] != (IMAGE_HEIGHT, IMAGE_WIDTH):
+#             rgb = cv2.resize(rgb, (IMAGE_WIDTH, IMAGE_HEIGHT))
+#         # Get detections with track IDs
+#         detections = frame_results.boxes
+#         xyxy = detections.xyxy.cpu().numpy()
+#         confidences = detections.conf.cpu().numpy()
+#         track_ids = detections.id.cpu().numpy() if detections.id is not None else np.arange(len(xyxy)) # Fallback if no IDs
+#         class_ids = detections.cls.cpu().numpy() if hasattr(detections, 'cls') else np.zeros(len(xyxy))
+#         # Collect valid bboxes and their track IDs
+#         valid_bboxes = []
+#         valid_track_ids = []
+#         valid_class_ids = []
+#         annotated_image = rgb.copy()
+#         for i, (bbox, conf, track_id, class_id) in enumerate(zip(xyxy, confidences, track_ids, class_ids)):
+#             if not validate_bbox(bbox, IMAGE_WIDTH, IMAGE_HEIGHT):
+#                 continue
+#             valid_bboxes.append(bbox)
+#             valid_track_ids.append(int(track_id)) # Track ID for persistence
+#             valid_class_ids.append(int(class_id))
+#             x1, y1, x2, y2 = map(int, bbox)
+#             cv2.rectangle(annotated_image, (x1, y1), (x2, y2), (0, 255, 0), 2)
+#             label = f"{CATEGORY_NAMES[int(class_id)]} ID:{track_id} Conf:{conf:.2f}"
+#             cv2.putText(annotated_image, label, (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
+#         # Run DetAny3D on valid bboxes (batched)
+#         detections_3d = []
+#         if valid_bboxes:
+#             center_cams, dimensions_list, rot_mats_list, class_idxs_list, scores_list, im_concat= get_3d_box_from_detany3d(
+#                 my_sam_model, cfg, rgb, K, valid_bboxes, valid_class_ids, valid_track_ids, threshold=0.5
+#             )
+#             print(f"Frame {frame_idx} center_cams:", center_cams)
+#             if not center_cams:
+#                 logger.info(f"No valid 3D detections in frame {frame_idx}; skipping")
+#             else:
+#                 # New visualization
+#                 class_names = [CATEGORY_NAMES[valid_class_ids[j]] for j in range(len(center_cams))]
+#                 # im_concat = overlay_3d_boxes_cv2(rgb, K, center_cams, dimensions_list, rot_mats_list, valid_track_ids, class_names)
+#                 # Save visualization
+#                 vis_path = frame_output_dir / "detections_vis.jpg"
+#                 cv2.imwrite(str(vis_path), im_concat)
+#                 logger.info(f"Saved visualization for frame {frame_idx} to {vis_path}")
+#                 # Collect results with track IDs
+#                 for j, (center_cam, dimensions, rotation, pred_class_idx, pred_score) in enumerate(zip(center_cams, dimensions_list, rot_mats_list, class_idxs_list, scores_list)):
+#                     orig_bbox = valid_bboxes[j] if j < len(valid_bboxes) else None
+#                     track_id = valid_track_ids[j] if j < len(valid_track_ids) else None
+#                     detections_3d.append({
+#                         "bbox_2d": orig_bbox.tolist() if orig_bbox is not None else None,
+#                         "track_id": track_id, # Added: Persistent ID from YOLO tracking
+#                         "sub_id": j,
+#                         "center_cam": center_cam.tolist(),
+#                         "dimensions": dimensions.tolist(),
+#                         "rotation": rotation.tolist(),
+#                         "score": pred_score
+#                     })
+#         # Save annotated image
+#         annotated_path = frame_output_dir / "annotated_image.jpg"
+#         cv2.imwrite(str(annotated_path), annotated_image)
+#         logger.info(f"Saved annotated image for frame {frame_idx} to {annotated_path}")
+#         # Save JSON results
+#         json_path = frame_output_dir / "detections_3d.json"
+#         with open(json_path, 'w') as f:
+#             json.dump({"detections": detections_3d}, f, indent=4)
+#         logger.info(f"Saved 3D detections for frame {frame_idx} to {json_path}")
+# # Setup (load models as in original)
+# if __name__ == "__main__":
+#     logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+#     with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
+#         cfg_dict = yaml.load(f.read(), Loader=yaml.FullLoader)
+#     cfg = Box(cfg_dict)
+#     my_sam_model = WrapModel(cfg)
+#     checkpoint = torch.load(cfg.resume, map_location='cuda:0')
+#     new_model_dict = my_sam_model.state_dict()
+#     for k, v in new_model_dict.items():
+#         if k in checkpoint['state_dict'].keys() and checkpoint['state_dict'][k].size() == new_model_dict[k].size():
+#             new_model_dict[k] = checkpoint['state_dict'][k].detach()
+#     my_sam_model.load_state_dict(new_model_dict)
+#     my_sam_model.to('cuda:0')
+#     my_sam_model.setup()
+#     my_sam_model.eval()
+#     dino_model = load_model("GroundingDINO/groundingdino/config/GroundingDINO_SwinB_cfg.py", "GroundingDINO/weights/groundingdino_swinb_cogcoor.pth")
+#     dino_model.to('cuda:0')
+#     frame_dir = r"/root/3DMapping/ovmono3d/thesis/a6/rgb" # Directory with frames (update if needed; for video, change in process_frame_sequence)
+#     fx= 522.117859
+#     fy= 522.117859
+#     cx= 637.880859
+#     cy= 358.013824
+#     example_K = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1]]) # Replace with your camera intrinsics (fx, fy, cx, cy)
+#     process_frame_sequence(frame_dir, example_K) # Call the new sequence processor add to the visulizatin the track point trajecroites (contain at least 10 points), and also in the lbale liest adding the track id and the class of it
+
+# Copyright (c) Meta Platforms, Inc. and affiliates
+# Imports (same as original, grouped)
+import argparse
+import colorsys
+import hashlib
+import io
+import json
+import logging
+import os
+import pickle
+import random
+import sys
+import yaml
+import cv2
+import matplotlib as mpl
+mpl.use('Agg')
+import matplotlib.pyplot as plt
+from mpl_toolkits.mplot3d import Axes3D
+import numpy as np
+import open3d as o3d
+import plotly.graph_objects as go
+import torch
+import torch.distributed as dist
+import torch.nn as nn
+import torch.nn.functional as F
+from PIL import Image
+from box import Box
+from collections import OrderedDict
+from groundingdino.util.inference import load_model
+from groundingdino.util.inference import predict as dino_predict
+from pathlib import Path
+from scipy.spatial.distance import directed_hausdorff
+from scipy.spatial.transform import Rotation as R
+from scipy.stats import mode
+from segment_anything.utils.transforms import ResizeLongestSide
+from torch.utils.data import DataLoader
+from torchvision.ops import box_convert
+import groundingdino.datasets.transforms as T
+from tqdm import tqdm, trange
+from ultralytics import YOLO
+sys.path.insert(0, 'Orient_Anything')
+from huggingface_hub import hf_hub_download
+from vision_tower import DINOv2_MLP
+from transformers import AutoImageProcessor
+from inference import get_3angle
+from utils import background_preprocess, render_3D_axis, overlay_images_with_scaling
+sys.path.append(os.path.join(os.getcwd(), 'detect_anything'))
+from train_utils import *
+from wrap_model import WrapModel
+# Disable distributed
+torch.distributed.is_available = lambda: False
+torch.distributed.is_initialized = lambda: False
+torch.distributed.get_world_size = lambda group=None: 1
+torch.distributed.get_rank = lambda group=None: 0
+logger = logging.getLogger("detany3d")
+sys.dont_write_bytecode = True
+sys.path.append(os.getcwd())
+np.set_printoptions(suppress=True)
+# Constants (adjusted for single image)
+CATEGORY_NAMES = ['cargo', 'box']
+BOX_CLASS_INDEX = CATEGORY_NAMES.index('box')
+CONFIDENCE_THRESHOLD = 0.5
+IMAGE_HEIGHT = 720 # Adjust to your image size
+IMAGE_WIDTH = 1280 # Adjust to your image size
+OUTPUT_DIR = "./single_image_output" # New output dir for test
+# Orient-Anything config
+OA_CHECKPOINT = hf_hub_download(repo_id="Viglong/Orient-Anything", filename="ronormsigma1/dino_weight.pt", repo_type="model", cache_dir='./')
+OA_DEVICE = 'cuda' if torch.cuda.is_available() else 'cpu'
+OA_MODEL = DINOv2_MLP(dino_mode='large', in_dim=1024, out_dim=360 + 180 + 360 + 2, evaluate=True, mask_dino=False, frozen_back=False)
+OA_MODEL.load_state_dict(torch.load(OA_CHECKPOINT, map_location='cpu'))
+OA_MODEL = OA_MODEL.to(OA_DEVICE)
+OA_MODEL.eval()
+OA_PREPROCESS = AutoImageProcessor.from_pretrained('facebook/dinov2-large', cache_dir='./')
+# Refinement debug
+EULER_SEQUENCE = 'yxz'
+FLIP_AZIMUTH = True
+SWAP_XZ_AXES = True
+PRINT_MATRICES = True
+# DetAny3D config
+CONFIG_FILE = "./detect_anything/configs/demo.yaml"
+CATEGORY_NAMES = ['person','box']
+torch.set_grad_enabled(False)
+
+# Global track history for 2D trajectories (in resized coordinates)
+track_history = {}  # track_id: list of np.array([u, v])
+
+def get_color_for_track(track_id):
+    """Generate a consistent color for a track_id using hash."""
+    h = int(hashlib.md5(str(track_id).encode()).hexdigest(), 16) % 360 / 360.0
+    return tuple(int(c * 255) for c in colorsys.hsv_to_rgb(h, 1.0, 1.0))
+
+def validate_bbox(bbox, image_width, image_height):
+    """Validate bounding box coordinates."""
+    x1, y1, x2, y2 = bbox
+    if not (0 <= x1 < x2 <= image_width and 0 <= y1 < y2 <= image_height):
+        logger.warning(f"Invalid bbox: {bbox} for image size ({image_width}, {image_height})")
+        return False
+    return True
+
+def crop_hw(img):
+    if img.dim() == 4:
+        img = img.squeeze(0)
+    h, w = img.shape[1:3]
+    assert max(h, w) % 112 == 0, "target_size must be divisible by 112"
+    new_h = (h // 14) * 14
+    new_w = (w // 14) * 14
+    center_h, center_w = h // 2, w // 2
+    start_h = center_h - new_h // 2
+    start_w = center_w - new_w // 2
+    img_cropped = img[:, start_h:start_h + new_h, start_w:start_w + new_w]
+    return img_cropped.unsqueeze(0)
+
+def preprocess(x, cfg):
+    sam_pixel_mean = torch.Tensor(cfg.dataset.pixel_mean).view(-1, 1, 1)
+    sam_pixel_std = torch.Tensor(cfg.dataset.pixel_std).view(-1, 1, 1)
+    x = (x - sam_pixel_mean) / sam_pixel_std
+    h, w = x.shape[-2:]
+    padh = cfg.model.pad - h
+    padw = cfg.model.pad - w
+    x = F.pad(x, (0, padw, 0, padh))
+    return x
+
+def preprocess_dino(x):
+    x = x / 255
+    IMAGENET_DATASET_MEAN = torch.tensor([0.485, 0.456, 0.406]).view(-1, 1, 1)
+    IMAGENET_DATASET_STD = torch.tensor([0.229, 0.224, 0.225]).view(-1, 1, 1)
+    x = (x - IMAGENET_DATASET_MEAN) / IMAGENET_DATASET_STD
+    return x
+
+def adjust_brightness(color, factor=1.0, v_min=0.0):
+    r, g, b = color
+    h, s, v = colorsys.rgb_to_hsv(r, g, b)
+    v = min(1.0, max(v_min, v * factor))
+    return colorsys.hsv_to_rgb(h, s, v)
+
+def get_3d_box_from_detany3d(my_sam_model, cfg, rgb, K, bboxes, class_ids, track_ids, threshold=0.5):
+    """Batch all 2D bboxes for single DetAny3D call, refine all candidates with intrinsic prompt."""
+    if isinstance(bboxes, np.ndarray) and bboxes.ndim == 1:
+        bboxes = [bboxes]
+    elif not isinstance(bboxes, list):
+        raise ValueError("bboxes must be list or single np.array[4]")
+    # Intrinsic text prompt
+    intrinsic_text = f"fx {K[0,0]:.2f} fy {K[1,1]:.2f} cx {K[0,2]:.2f} cy {K[1,2]:.2f}"
+    # Batch all bboxes
+    img = cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB)
+    raw_img = img.copy()
+    original_size = raw_img.shape[:2]
+    img_torch = torch.from_numpy(raw_img).permute(2, 0, 1).float().unsqueeze(0)
+    sam_trans = ResizeLongestSide(cfg.model.pad)
+    img_torch = sam_trans.apply_image_torch(img_torch)
+    resized_size = img_torch.shape[2:]  # Save size after resizing
+    img_torch = crop_hw(img_torch)
+    before_pad_size = tuple(img_torch.shape[2:])
+    img_for_sam = preprocess(img_torch, cfg).to('cuda:0')
+    img_for_dino = preprocess_dino(img_torch).to('cuda:0')
+    vit_pad_size = (before_pad_size[0] // cfg.model.image_encoder.patch_size, before_pad_size[1] // cfg.model.image_encoder.patch_size) if cfg.model.vit_pad_mask else (cfg.model.pad // cfg.model.image_encoder.patch_size, cfg.model.pad // cfg.model.image_encoder.patch_size)
+    bbox_2d_list = [b.astype(int).tolist() for b in bboxes if validate_bbox(b, rgb.shape[1], rgb.shape[0])]
+    if not bbox_2d_list:
+        return [], [], [], [], [], rgb.copy()
+    bbox_2d_tensor = sam_trans.apply_boxes_torch(torch.tensor(bbox_2d_list), original_size).to(torch.int).to('cuda:0')
+    input_dict = {
+        "images": img_for_sam,
+        'vit_pad_size': torch.tensor(vit_pad_size).to('cuda:0').unsqueeze(0),
+        "images_shape": torch.Tensor(before_pad_size).to('cuda:0').unsqueeze(0),
+        "image_for_dino": img_for_dino,
+        "boxes_coords": bbox_2d_tensor,
+        "text": intrinsic_text,
+    }
+    ret_dict = my_sam_model(input_dict)
+    pred_K = ret_dict['pred_K']
+    K_np = pred_K.detach().cpu().numpy()
+    decoded_bboxes_pred_2d, decoded_bboxes_pred_3d = decode_bboxes(ret_dict, cfg, pred_K)
+    rot_mat = rotation_6d_to_matrix(ret_dict['pred_pose_6d'])
+    pred_box_ious = ret_dict.get('pred_box_ious', None)
+    if len(decoded_bboxes_pred_2d) == 0:
+        return [], [], [], [], [], rgb.copy()
+    # Color sampling
+    pixels = raw_img.reshape(-1, 3) / 255.0
+    brightness = pixels.mean(axis=1)
+    prob = brightness / brightness.sum()
+    sampled_indices = np.random.choice(pixels.shape[0], min(100, pixels.shape[0]), p=prob, replace=False)
+    sampled_colors = pixels[sampled_indices]
+    sampled_colors = sorted(sampled_colors, key=lambda c: colorsys.rgb_to_hsv(*c)[2])
+    adjusted_colors = [adjust_brightness(c, factor=2.0, v_min=0.4) for c in sampled_colors]
+    # Origin img
+    img_slice = img_for_sam[0, :, :before_pad_size[0], :before_pad_size[1]].cpu()
+    origin_img = torch.Tensor([58.395, 57.12, 57.375]).view(-1, 1, 1) * img_slice + torch.Tensor([123.675, 116.28, 103.53]).view(-1, 1, 1)
+    # Calculate scales and crop offsets
+    scale_h = resized_size[0] / original_size[0]
+    scale_w = resized_size[1] / original_size[1]
+    start_h = (resized_size[0] - before_pad_size[0]) // 2
+    start_w = (resized_size[1] - before_pad_size[1]) // 2
+    # No refinement with Orient-Anything
+    # Aggregate all valid
+    center_cams, dimensions_list, rot_mats_list, class_idxs_list, scores_list = [], [], [], [], []
+    for i in range(len(decoded_bboxes_pred_3d)):
+        x, y, z, w, h, l, yaw = decoded_bboxes_pred_3d[i].detach().cpu().numpy()
+        rot_mat_i = rot_mat[i].detach().cpu().numpy()
+        center_cam = np.array([x, y, z], dtype=np.float32)
+        dimensions = np.array([w, h, l], dtype=np.float32)
+        pred_class_idx = class_ids[i]
+        pred_score = pred_box_ious[i][torch.argmax(pred_box_ious[i])].item() if pred_box_ious is not None else 1.0
+        if pred_score >= threshold:
+            center_cams.append(center_cam)
+            dimensions_list.append(dimensions)
+            rot_mats_list.append(rot_mat_i)
+            class_idxs_list.append(pred_class_idx)
+            scores_list.append(pred_score)
+            # Append transformed 2D center to history
+            center_u = (bboxes[i][0] + bboxes[i][2]) / 2
+            center_v = (bboxes[i][1] + bboxes[i][3]) / 2
+            transformed_u = center_u * scale_w - start_w
+            transformed_v = center_v * scale_h - start_h
+            center_2d = np.array([transformed_u, transformed_v])
+            track_id = track_ids[i]
+            if track_id not in track_history:
+                track_history[track_id] = []
+            track_history[track_id].append(center_2d)
+            # Limit to last 20 points
+            track_history[track_id] = track_history[track_id][-20:]
+    # Vis all
+    label_list = [f"{CATEGORY_NAMES[class_ids[i]]} ID:{track_ids[i]}" for i in range(len(bboxes))]
+    vis_img = visualize_boxes(decoded_bboxes_pred_3d, rot_mat, decoded_bboxes_pred_2d, label_list, pred_box_ious, adjusted_colors, origin_img, K_np)
+    # Draw trajectories on vis_img
+    for track_id, points in track_history.items():
+        if len(points) >= 10:
+            points_array = np.array(points, dtype=np.int32)
+            color = get_color_for_track(track_id)
+            cv2.polylines(vis_img, [points_array], isClosed=False, color=color, thickness=2)
+    if not center_cams:
+        return [], [], [], [], [], rgb.copy()
+    return center_cams, dimensions_list, rot_mats_list, class_idxs_list, scores_list, vis_img
+
+def get_rotation_matrix(rotation):
+    rotation = np.array(rotation)
+    if rotation.ndim == 2 and rotation.shape == (3, 3):
+        return rotation
+    elif rotation.ndim == 1 and rotation.size == 9:
+        return rotation.reshape(3, 3)
+    elif rotation.ndim == 1 and rotation.size == 6:
+        rot = rotation.reshape(2, 3)
+        b1 = rot[0] / np.linalg.norm(rot[0])
+        b3 = np.cross(b1, rot[1])
+        b3 /= np.linalg.norm(b3)
+        b2 = np.cross(b3, b1)
+        return np.vstack((b1, b2, b3))
+    else:
+        raise ValueError(f"Unknown rotation shape: {rotation.shape}")
+
+def visualize_boxes(bboxes_3d, rot_mat, decoded_bboxes_pred_2d, label_list, pred_box_ious, adjusted_colors, origin_img, K_np):
+    todo = cv2.cvtColor(origin_img.permute(1, 2, 0).numpy(), cv2.COLOR_RGB2BGR)
+    for i in range(len(decoded_bboxes_pred_2d)):
+        if i >= len(adjusted_colors):
+            break
+        x, y, z, w, h, l, yaw = bboxes_3d[i].detach().cpu().numpy()
+        rot_mat_i = rot_mat[i].detach().cpu().numpy()
+        vertices_3d, fore_plane_center_3d = compute_3d_bbox_vertices(x, y, z, w, h, l, yaw, rot_mat_i)
+        vertices_2d = project_to_image(vertices_3d, K_np.squeeze(0))
+        fore_plane_center_2d = project_to_image(fore_plane_center_3d, K_np.squeeze(0))
+        color = adjusted_colors[i]
+        color = [min(255, c * 255) for c in color]
+        best_j = torch.argmax(pred_box_ious[i])
+        iou_score = pred_box_ious[i][best_j].item()
+        draw_bbox_2d(todo, vertices_2d, color=(int(color[0]), int(color[1]), int(color[2])), thickness=3)
+        if label_list[i] is not None:
+            draw_text(todo, f"{label_list[i]} {[round(c, 2) for c in bboxes_3d[i][3:6].detach().cpu().numpy().tolist()]}", box_cxcywh_to_xyxy(decoded_bboxes_pred_2d[i]).detach().cpu().numpy().tolist(), scale=0.50 * todo.shape[0] / 500, bg_color=color)
+    return todo
+
+def process_single_image(image_path: str, K: np.ndarray, output_dir: str = OUTPUT_DIR):
+    """Process a single RGB image for 3D box detection (original function, without tracking)."""
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    # Load image
+    rgb = cv2.imread(image_path) # BGR
+    if rgb is None:
+        raise ValueError(f"Failed to load image: {image_path}")
+    original_h, original_w = rgb.shape[:2]
+    resized = False
+    if (original_h, original_w) != (IMAGE_HEIGHT, IMAGE_WIDTH):
+        rgb = cv2.resize(rgb, (IMAGE_WIDTH, IMAGE_HEIGHT))
+        resized = True
+    # YOLO 2D detection (no tracking)
+    yolo_model = YOLO(r'/root/DetAny3D/thesis_3d/best.pt') # Adjust path if needed
+    results = yolo_model.predict(source=image_path, conf=CONFIDENCE_THRESHOLD, verbose=False)
+    detections = results[0].boxes
+    xyxy = detections.xyxy.cpu().numpy()
+    confidences = detections.conf.cpu().numpy()
+    class_ids = detections.cls.cpu().numpy()
+    # Scale bboxes if image was resized
+    if resized:
+        scale_h = IMAGE_HEIGHT / original_h
+        scale_w = IMAGE_WIDTH / original_w
+        xyxy[:, [0, 2]] *= scale_w
+        xyxy[:, [1, 3]] *= scale_h
+    # Collect all valid bboxes
+    valid_bboxes = []
+    valid_class_ids = []
+    annotated_image = rgb.copy()
+    for i, (bbox, conf, class_id) in enumerate(zip(xyxy, confidences, class_ids)):
+        if not validate_bbox(bbox, IMAGE_WIDTH, IMAGE_HEIGHT):
+            continue
+        valid_bboxes.append(bbox)
+        valid_class_ids.append(int(class_id))
+        x1, y1, x2, y2 = map(int, bbox)
+        cv2.rectangle(annotated_image, (x1, y1), (x2, y2), (0, 255, 0), 2)
+        label = f"{CATEGORY_NAMES[int(class_id)]} Conf:{conf:.2f}"
+        cv2.putText(annotated_image, label, (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
+    # Run DetAny3D once on all valid bboxes
+    detections_3d = []
+    if valid_bboxes:
+        center_cams, dimensions_list, rot_mats_list, class_idxs_list, scores_list, im_concat = get_3d_box_from_detany3d(
+            my_sam_model, cfg, rgb, K, valid_bboxes, valid_class_ids, list(range(len(valid_bboxes))), threshold=0.5
+        )
+        print("center_cams:", center_cams)
+        if not center_cams:
+            logger.info("No valid 3D detections; skipping")
+        else:
+            track_ids = list(range(len(center_cams))) # Fallback IDs
+            class_names = [CATEGORY_NAMES[valid_class_ids[j]] for j in range(len(center_cams))]
+            vis_path = output_dir / "detections_vis.jpg"
+            cv2.imwrite(str(vis_path), im_concat)
+            logger.info(f"Saved visualization to {vis_path}")
+            # Collect results (one entry per 3D detection)
+            for j, (center_cam, dimensions, rotation, pred_class_idx, pred_score) in enumerate(zip(center_cams, dimensions_list, rot_mats_list, class_idxs_list, scores_list)):
+                # Map back to original bbox (approximate by index, since batched)
+                orig_bbox = valid_bboxes[j] if j < len(valid_bboxes) else None
+                detections_3d.append({
+                    "bbox_2d": orig_bbox.tolist() if orig_bbox is not None else None,
+                    "sub_id": j,
+                    "center_cam": center_cam.tolist(),
+                    "dimensions": dimensions.tolist(),
+                    "rotation": rotation.tolist(),
+                    "score": pred_score
+                })
+    # Save annotated image
+    annotated_path = output_dir / "annotated_image.jpg"
+    cv2.imwrite(str(annotated_path), annotated_image)
+    logger.info(f"Saved annotated image to {annotated_path}")
+    # Save JSON results
+    json_path = output_dir / "detections_3d.json"
+    with open(json_path, 'w') as f:
+        json.dump({"detections": detections_3d}, f, indent=4)
+    logger.info(f"Saved 3D detections to {json_path}")
+
+def process_frame_sequence(frame_dir: str, K: np.ndarray, output_dir: str = OUTPUT_DIR):
+    """Process a sequence of RGB frames (e.g., from a directory) with YOLO tracking for persistent IDs across frames."""
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    # YOLO with tracking
+    yolo_model = YOLO(r'/root/DetAny3D/thesis_3d/best.pt') # Adjust path if needed
+    # Source as directory pattern for sequential processing (treat as video sequence)
+    source = os.path.join(frame_dir, '*.jpg') # Assumes sorted frames; for video, use video_path.mp4
+    results = yolo_model.track(source=source, conf=CONFIDENCE_THRESHOLD, verbose=False, persist=True) # Enable tracking with persist for ID continuity
+    # Process each frame
+    frame_paths = sorted([os.path.join(frame_dir, f) for f in os.listdir(frame_dir) if f.endswith('.jpg')]) # Ensure order
+    for frame_idx, (frame_path, frame_results) in enumerate(zip(frame_paths, results)):
+        frame_output_dir = output_dir / f"frame_{frame_idx:06d}"
+        frame_output_dir.mkdir(parents=True, exist_ok=True)
+        # Load frame
+        rgb = cv2.imread(frame_path) # BGR
+        if rgb is None:
+            logger.warning(f"Failed to load frame: {frame_path}")
+            continue
+        original_h, original_w = rgb.shape[:2]
+        resized = False
+        if (original_h, original_w) != (IMAGE_HEIGHT, IMAGE_WIDTH):
+            rgb = cv2.resize(rgb, (IMAGE_WIDTH, IMAGE_HEIGHT))
+            resized = True
+        # Get detections with track IDs
+        detections = frame_results.boxes
+        xyxy = detections.xyxy.cpu().numpy()
+        confidences = detections.conf.cpu().numpy()
+        track_ids = detections.id.cpu().numpy() if detections.id is not None else np.arange(len(xyxy)) # Fallback if no IDs
+        class_ids = detections.cls.cpu().numpy() if hasattr(detections, 'cls') else np.zeros(len(xyxy))
+        # Scale bboxes if image was resized
+        if resized:
+            scale_h = IMAGE_HEIGHT / original_h
+            scale_w = IMAGE_WIDTH / original_w
+            xyxy[:, [0, 2]] *= scale_w
+            xyxy[:, [1, 3]] *= scale_h
+        # Collect valid bboxes and their track IDs
+        valid_bboxes = []
+        valid_track_ids = []
+        valid_class_ids = []
+        annotated_image = rgb.copy()
+        for i, (bbox, conf, track_id, class_id) in enumerate(zip(xyxy, confidences, track_ids, class_ids)):
+            if not validate_bbox(bbox, IMAGE_WIDTH, IMAGE_HEIGHT):
+                continue
+            valid_bboxes.append(bbox)
+            valid_track_ids.append(int(track_id)) # Track ID for persistence
+            valid_class_ids.append(int(class_id))
+            x1, y1, x2, y2 = map(int, bbox)
+            cv2.rectangle(annotated_image, (x1, y1), (x2, y2), (0, 255, 0), 2)
+            label = f"{CATEGORY_NAMES[int(class_id)]} ID:{track_id} Conf:{conf:.2f}"
+            cv2.putText(annotated_image, label, (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
+        # Run DetAny3D on valid bboxes (batched)
+        detections_3d = []
+        if valid_bboxes:
+            center_cams, dimensions_list, rot_mats_list, class_idxs_list, scores_list, im_concat= get_3d_box_from_detany3d(
+                my_sam_model, cfg, rgb, K, valid_bboxes, valid_class_ids, valid_track_ids, threshold=0.5
+            )
+            print(f"Frame {frame_idx} center_cams:", center_cams)
+            if not center_cams:
+                logger.info(f"No valid 3D detections in frame {frame_idx}; skipping")
+            else:
+                # New visualization
+                class_names = [CATEGORY_NAMES[valid_class_ids[j]] for j in range(len(center_cams))]
+                # im_concat = overlay_3d_boxes_cv2(rgb, K, center_cams, dimensions_list, rot_mats_list, valid_track_ids, class_names)
+                # Save visualization
+                vis_path = frame_output_dir / "detections_vis.jpg"
+                cv2.imwrite(str(vis_path), im_concat)
+                logger.info(f"Saved visualization for frame {frame_idx} to {vis_path}")
+                # Collect results with track IDs
+                for j, (center_cam, dimensions, rotation, pred_class_idx, pred_score) in enumerate(zip(center_cams, dimensions_list, rot_mats_list, class_idxs_list, scores_list)):
+                    orig_bbox = valid_bboxes[j] if j < len(valid_bboxes) else None
+                    track_id = valid_track_ids[j] if j < len(valid_track_ids) else None
+                    detections_3d.append({
+                        "bbox_2d": orig_bbox.tolist() if orig_bbox is not None else None,
+                        "track_id": track_id, # Added: Persistent ID from YOLO tracking
+                        "sub_id": j,
+                        "center_cam": center_cam.tolist(),
+                        "dimensions": dimensions.tolist(),
+                        "rotation": rotation.tolist(),
+                        "score": pred_score
+                    })
+        # Save annotated image
+        annotated_path = frame_output_dir / "annotated_image.jpg"
+        cv2.imwrite(str(annotated_path), annotated_image)
+        logger.info(f"Saved annotated image for frame {frame_idx} to {annotated_path}")
+        # Save JSON results
+        json_path = frame_output_dir / "detections_3d.json"
+        with open(json_path, 'w') as f:
+            json.dump({"detections": detections_3d}, f, indent=4)
+        logger.info(f"Saved 3D detections for frame {frame_idx} to {json_path}")
+
+# Setup (load models as in original)
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+    with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
+        cfg_dict = yaml.load(f.read(), Loader=yaml.FullLoader)
+    cfg = Box(cfg_dict)
+    my_sam_model = WrapModel(cfg)
+    checkpoint = torch.load(cfg.resume, map_location='cuda:0')
+    new_model_dict = my_sam_model.state_dict()
+    for k, v in new_model_dict.items():
+        if k in checkpoint['state_dict'].keys() and checkpoint['state_dict'][k].size() == new_model_dict[k].size():
+            new_model_dict[k] = checkpoint['state_dict'][k].detach()
+    my_sam_model.load_state_dict(new_model_dict)
+    my_sam_model.to('cuda:0')
+    my_sam_model.setup()
+    my_sam_model.eval()
+    dino_model = load_model("GroundingDINO/groundingdino/config/GroundingDINO_SwinB_cfg.py", "GroundingDINO/weights/groundingdino_swinb_cogcoor.pth")
+    dino_model.to('cuda:0')
+    frame_dir = r"/root/3DMapping/ovmono3d/thesis/a6/rgb" # Directory with frames (update if needed; for video, change in process_frame_sequence)
+    fx= 522.117859
+    fy= 522.117859
+    cx= 637.880859
+    cy= 358.013824
+    example_K = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1]]) # Replace with your camera intrinsics (fx, fy, cx, cy)
+    process_frame_sequence(frame_dir, example_K) # Call the new sequence processor add to the visulizatin the track point trajecroites (contain at least 10 points), and also in the lbale liest adding the track id and the class of it
